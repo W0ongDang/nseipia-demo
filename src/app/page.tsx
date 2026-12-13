@@ -30,6 +30,12 @@ import { DrawPad } from "./DrawPad";
 type Input = { src: string; label: string };
 type Choice = Record<SlotKey, string> & { color: string; itemType: string; keyword: string };
 type Line = [string, string];
+type Pick = "must" | "avoid";
+type Request = { images: { mediaType: string; data: string }[]; text: string; part: string };
+
+const PICK_LABEL: Record<Pick, string> = { must: "꼭 넣기", avoid: "빼기" };
+// 칩을 누를 때마다 기본 → 꼭 넣기 → 빼기 → 기본으로 돕니다.
+const nextPick = (p: Pick | undefined): Pick | undefined => (p === undefined ? "must" : p === "must" ? "avoid" : undefined);
 
 // 대화에 쌓이는 말풍선. 버튼이 있는 말풍선은 맨 마지막일 때만 버튼을 보여 줍니다.
 type NewMsg =
@@ -174,6 +180,9 @@ export default function Home() {
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState<number | null>(null);
   const [whyOpen, setWhyOpen] = useState<number | null>(null);
+  // 마지막으로 보낸 재료와 요소 칩 선택. 다시 만들 때 같은 재료에 선택만 더해 보냅니다.
+  const [lastRequest, setLastRequest] = useState<Request | null>(null);
+  const [picks, setPicks] = useState<Record<string, Pick>>({});
   const nextId = useRef(1);
   const fileRef = useRef<HTMLInputElement>(null);
   const resultRef = useRef<HTMLInputElement>(null);
@@ -211,10 +220,33 @@ export default function Home() {
     setText("");
     setBusy(true);
     try {
-      const images = sent.map((i) => fromDataUrl(i.src));
-      openSheet(await post<OrderSheet>("/api/order", { images, text: said, part }), false);
+      const request = { images: sent.map((i) => fromDataUrl(i.src)), text: said, part };
+      setLastRequest(request);
+      setPicks({});
+      openSheet(await post<OrderSheet>("/api/order", request), false);
     } catch (e) {
       replaceLoading({ from: "ai", kind: "error", text: e instanceof Error ? e.message : "주문서를 만들지 못했습니다." });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const picked = (p: Pick) => Object.keys(picks).filter((k) => picks[k] === p);
+
+  // 같은 재료에 꼭 넣기, 빼기 선택을 더해 주문서를 다시 씁니다.
+  async function remake() {
+    if (busy || !lastRequest) return;
+    const must = picked("must");
+    const avoid = picked("avoid");
+    const said = [must.length ? `꼭 넣기: ${must.join(", ")}` : "", avoid.length ? `빼기: ${avoid.join(", ")}` : ""]
+      .filter(Boolean)
+      .join(" / ");
+    push({ from: "user", inputs: [], text: said }, { from: "ai", kind: "loading", text: "고른 대로 주문서를 다시 쓰고 있어요…" });
+    setBusy(true);
+    try {
+      openSheet(await post<OrderSheet>("/api/order", { ...lastRequest, must, avoid }), false);
+    } catch (e) {
+      replaceLoading({ from: "ai", kind: "error", text: e instanceof Error ? e.message : "주문서를 다시 만들지 못했습니다." });
     } finally {
       setBusy(false);
     }
@@ -337,6 +369,52 @@ export default function Home() {
                 <Text type="supporting" display="block">
                   {sh.keyword.ko}
                 </Text>
+              </>
+            )}
+            {SLOTS.filter((s) => s.key.startsWith("motif") && sh.slots[s.key].how === "분위기로 흡수").map((s) => (
+              <Text key={s.key} type="supporting" display="block" color="secondary">
+                {GAME_LABEL[s.key]} {sh.slots[s.key].value}는 원하는 요소에서 온 게 아니라 분위기로 고른 칸이에요. 결과에 무늬가 생길
+                수 있어요.
+              </Text>
+            ))}
+            {!m.example && (
+              <>
+                <Dots />
+                <Section>꼭 넣을 것, 뺄 것</Section>
+                <Text type="supporting" display="block">
+                  찾은 요소를 누르면 꼭 넣기, 한 번 더 누르면 빼기예요. 사진에 보여도 원하지 않는 요소는 빼 주세요.
+                </Text>
+                <HStack gap={1} wrap="wrap">
+                  {[...new Set([...sh.elements.map((e) => e.name), ...Object.keys(picks)])].map((name) => (
+                    <button
+                      key={name}
+                      type="button"
+                      className="g-pick"
+                      data-pick={picks[name]}
+                      disabled={!isLast || busy}
+                      aria-label={`${name}${picks[name] ? `, ${PICK_LABEL[picks[name]]}` : ""}`}
+                      onClick={() =>
+                        setPicks((prev) => {
+                          const next = { ...prev };
+                          const p = nextPick(prev[name]);
+                          if (p) next[name] = p;
+                          else delete next[name];
+                          return next;
+                        })
+                      }
+                    >
+                      {picks[name] === "must" ? "✓ " : ""}
+                      {name}
+                    </button>
+                  ))}
+                </HStack>
+                {isLast && (
+                  <Button
+                    label="고른 대로 다시 만들기"
+                    isDisabled={busy || !lastRequest || Object.keys(picks).length === 0}
+                    onClick={remake}
+                  />
+                )}
               </>
             )}
             <Dots />
